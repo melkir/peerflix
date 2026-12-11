@@ -5962,7 +5962,7 @@ dependencies = [
 
 [[package]]
 name = "peerflix"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5984,7 +5984,7 @@ dependencies = [
 
 [[package]]
 name = "peerflix-app"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
