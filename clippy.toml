@@ -1,2 +1,5 @@
 # Tests panic on purpose; unwrap_used is for the code they test.
 allow-unwrap-in-tests = true
+# Tighter than clippy's defaults (100 lines, complexity 25).
+too-many-lines-threshold = 60
+cognitive-complexity-threshold = 15

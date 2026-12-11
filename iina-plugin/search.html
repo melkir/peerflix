@@ -224,7 +224,7 @@
         kind: "pending",
       };
       const title = state.torrent?.title ?? row.title;
-      iina.postMessage(episode ? "playEpisode" : "open", { pick: id, source: row.source, title, index: row.index });
+      iina.postMessage("open", { pick: id, source: row.source, title, index: row.index });
       if (!episode) {
         setTimeout(() => {
           if (state.picking?.pick !== id || state.picking.text !== "Fetching files…") return;

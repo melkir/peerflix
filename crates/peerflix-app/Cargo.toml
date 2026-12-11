@@ -11,7 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-peerflix-core.workspace = true
+peerflix.workspace = true
 anyhow.workspace = true
 gpui-kit = "0.12"
 librqbit.workspace = true

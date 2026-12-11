@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/peerflix", "crates/peerflix-core"]
+default-members = ["crates/peerflix"]
 
 [workspace.package]
 version = "0.11.0"
@@ -10,23 +10,34 @@ rust-version = "1.98.1"
 repository = "https://github.com/melkir/peerflix"
 license = "MIT"
 
-# Clippy's defaults, plus the pedantic lints that catch real waste or panics
-# here, and a SAFETY comment on every unsafe block; the pedantic group whole is
-# mostly noise for this code.
+# Clippy's defaults, plus pedantic lints that catch waste and panics, and
+# guards against what AI-written code tends toward: silenced lints, long and
+# tangled functions, bool flags standing in for enums, wildcard matches that
+# hide new variants, and leftover debugging.
+[workspace.lints.rust]
+unused_qualifications = "warn"
+
 [workspace.lints.clippy]
+allow_attributes = "deny"
 cloned_instead_of_copied = "warn"
+cognitive_complexity = "warn"
+dbg_macro = "warn"
+fn_params_excessive_bools = "warn"
 format_push_string = "warn"
 implicit_clone = "warn"
-inefficient_to_string = "warn"
 items_after_statements = "warn"
-iter_on_single_items = "warn"
 manual_let_else = "warn"
+match_bool = "warn"
+match_wildcard_for_single_variants = "warn"
 needless_collect = "warn"
 needless_pass_by_value = "warn"
 redundant_clone = "warn"
 redundant_closure_for_method_calls = "warn"
+redundant_else = "warn"
 semicolon_if_nothing_returned = "warn"
-string_lit_as_bytes = "warn"
+struct_excessive_bools = "warn"
+todo = "warn"
+too_many_lines = "warn"
 undocumented_unsafe_blocks = "warn"
 unnecessary_wraps = "warn"
 unused_async = "warn"
@@ -34,7 +45,7 @@ unused_async = "warn"
 unwrap_used = "warn"
 
 [workspace.dependencies]
-peerflix-core = { path = "crates/peerflix-core" }
+peerflix = { path = "crates/peerflix" }
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

@@ -14,10 +14,6 @@ const POLL = 1000;
 // be gone, as when its download failed.
 const MISSES = 3;
 
-// How long peerflix waits for an episode to be picked, in milliseconds, less
-// a margin for the time a pick takes to reach it.
-const PICK_WAIT = 10 * 60 * 1000 - 30 * 1000;
-
 // Where peerflix is looked for when its preference is empty. Apps started
 // from the Dock don't get the shell's PATH. mise's shim comes last, as it
 // only runs outside a shell when mise has a global version set.
@@ -63,18 +59,12 @@ done
 /bin/rm -f "$out" "$err"
 `;
 
-// The peerflix that listed a torrent's episodes and waits for one to be
-// picked, with the torrent's source, control URL and when it stops waiting.
-let pending = null;
 // The id of the search window's pick being started, if any. A newer pick, or
-// the window giving it up, replaces it, and a peerflix started for a pick
-// that isn't current is stopped rather than played.
+// the window giving it up, replaces it, and a stream started for a pick that
+// isn't current is stopped rather than played.
 let current = null;
-// The info hash of each torrent peerflix listed, by source, to tell a pick
-// of a torrent that's playing.
-const hashes = new Map();
-// The streams players were opened on, each a name, the torrent's info hash,
-// a control URL, the latest status and how many polls in a row its peerflix
+// The streams players were opened on, each a name, the torrent's source, a
+// control URL, the latest status and how many polls in a row its peerflix
 // didn't answer, by player ID, until the player closes, the stream is
 // stopped or its peerflix is gone.
 const streams = new Map();
@@ -94,8 +84,7 @@ function showWindow() {
   win.setFrame(560, 640);
   win.onMessage("search", search);
   win.onMessage("open", open);
-  win.onMessage("playEpisode", playEpisode);
-  win.onMessage("cancel", cancel);
+  win.onMessage("cancel", () => (current = null));
   win.onMessage("pause", ({ id }) => togglePause(id));
   win.onMessage("stop", ({ id }) => stopStream(id));
   win.open();
@@ -132,7 +121,7 @@ async function findPeerflix() {
 // running if it doesn't exit. Throws peerflix's error when it fails.
 async function run(args) {
   const bin = await findPeerflix();
-  const res = await utils.exec("/bin/sh", ["-c", FIRST_LINE, "sh", bin, ...args]);
+  const res = await onMain(utils.exec("/bin/sh", ["-c", FIRST_LINE, "sh", bin, ...args]));
   if (res.status !== 0) {
     // The first error line says what went wrong; later ones tend to be
     // advice, as with mise's shim.
@@ -161,73 +150,48 @@ async function search({ category, query }) {
   }
 }
 
-// The search window shows how pick is starting on its row.
-function progress(pick, text) {
-  post("progress", { pick, text });
-}
-
 function failed(pick, text) {
   if (pick !== current) return;
   current = null;
   post("failed", { pick, text });
 }
 
-// Starts peerflix on source, which answers with the torrent's files and
-// episodes and the control URL to pick one from, then plays the file at
-// index, or the torrent's largest video; or, when neither is given and it
-// holds several episodes, lists them to pick from, keeping peerflix waiting.
-// The search window shows "Fetching files…" meanwhile.
+// Plays the file at index of the torrent at source, in a new player. Without
+// an index, lists the torrent's episodes for the search window to pick from,
+// or plays its only one. A stream of the same torrent stops first; peerflix
+// waits for it to let go of the torrent's files.
 async function open({ pick, source, title, index = null }) {
-  cancelPending();
   current = pick;
+  const path = source.startsWith("~") ? utils.resolvePath(source) : source;
+  let served;
   try {
-    const path = source.startsWith("~") ? utils.resolvePath(source) : source;
-    const out = JSON.parse(await run(["--json", "--", path]));
-    const { files, episodes, control, info_hash: infoHash } = out;
-    // peerflix searched for a .torrent file that isn't there.
-    if (!control) throw new Error(`There's no torrent file at ${source}.`);
-    hashes.set(source, infoHash);
-    if (pick !== current) return stopPeerflix(control);
-    if (index != null || episodes.length < 2) {
-      progress(pick, "Starting…");
-      return await streamFile(pick, control, index, infoHash);
+    if (index == null) {
+      const { episodes } = JSON.parse(await run(["--json", "--", path]));
+      // peerflix searched for a .torrent file that isn't there.
+      if (!episodes) throw new Error(`There's no torrent file at ${source}.`);
+      if (pick !== current) return;
+      if (episodes.length > 1) {
+        current = null;
+        return post("episodes", { pick, source, title, episodes });
+      }
+      index = episodes[0].index;
+      post("progress", { pick, text: "Starting…" });
     }
-    pending = { source, control, until: Date.now() + PICK_WAIT };
-    current = null;
-    const byIndex = Object.fromEntries(files.map((f) => [f.index, f]));
-    post("episodes", { pick, source, title, episodes: episodes.map((i) => byIndex[i]) });
+    for (const [id, s] of streams) if (s.source === source) stopStream(id);
+    served = JSON.parse(await run(["--json", "--index", String(index), "--", path]));
+    if (pick !== current) return stopPeerflix(served.control);
+    const id = global.createPlayerInstance({ url: served.url, label: "peerflix", enablePlugins: true });
+    // The player's main.js has run by now, though its video may not have
+    // loaded.
+    global.postMessage(id, "subtitles", served.subtitles);
+    streams.set(id, { name: served.name, source, control: served.control, status: null, misses: 0 });
   } catch (e) {
-    failed(pick, e.message);
+    if (served) stopPeerflix(served.control);
+    return failed(pick, e.message);
   }
-}
-
-// Plays the episode at index of source, picked from the list the waiting
-// peerflix sent, or with a new peerflix once that one has started one or
-// stopped waiting. The stream of the torrent playing, if any, stops first,
-// so the new peerflix has its peers. The search window shows "Starting…"
-// meanwhile.
-async function playEpisode({ pick, source, title, index }) {
-  current = pick;
-  const infoHash = hashes.get(source);
-  stopTorrent(infoHash);
-  if (pending?.source !== source || Date.now() > pending.until) {
-    return open({ pick, source, title, index });
-  }
-  const { control } = pending;
-  pending = null;
-  return streamFile(pick, control, index, infoHash);
-}
-
-// Gives up the pick being started, and the episodes being picked from.
-function cancel() {
   current = null;
-  cancelPending();
-}
-
-// Stops the peerflix waiting for an episode to be picked, if any.
-function cancelPending() {
-  if (pending) stopPeerflix(pending.control);
-  pending = null;
+  post("started", { pick });
+  watch();
 }
 
 // Settles as promise does, on the main thread, where IINA must create
@@ -248,45 +212,6 @@ function body(res) {
 // Stops the peerflix at control.
 function stopPeerflix(control) {
   http.delete(control, {}).catch(() => {});
-}
-
-// Asks peerflix at control to stream the file at index, or its largest
-// video, of the torrent with infoHash, and plays the stream in a new player,
-// unless pick was given up meanwhile. A stream of the same torrent still
-// playing, as when it's picked from the results again, is stopped first;
-// peerflix waits for the one stopped to let go of the torrent's files.
-async function streamFile(pick, control, index, infoHash) {
-  stopTorrent(infoHash);
-  let served;
-  try {
-    const res = await onMain(http.put(index == null ? control : `${control}?index=${index}`, {}));
-    served = body(res);
-  } catch (res) {
-    // peerflix waits for another pick after one of a file there isn't.
-    stopPeerflix(control);
-    return failed(pick, res.text?.trim() || "peerflix didn't answer.");
-  }
-  if (pick !== current) return stopPeerflix(control);
-  let id;
-  try {
-    id = global.createPlayerInstance({ url: served.url, label: "peerflix", enablePlugins: true });
-    // The player's main.js has run by now, though its video may not have
-    // loaded.
-    global.postMessage(id, "subtitles", served.subtitles.map((s) => s.url));
-  } catch (e) {
-    stopPeerflix(control);
-    return failed(pick, e.message);
-  }
-  current = null;
-  post("started", { pick });
-  streams.set(id, { name: served.name, infoHash, control, status: null, misses: 0 });
-  watch();
-}
-
-// Stops the streams of the torrent with infoHash, if any, closing their
-// players.
-function stopTorrent(infoHash) {
-  for (const [id, s] of streams) if (s.infoHash === infoHash) stopStream(id);
 }
 
 // Sends each stream's status to its player, and all of them to the search

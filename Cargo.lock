@@ -5965,33 +5965,6 @@ name = "peerflix"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "clap",
- "librqbit",
- "peerflix-core",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "peerflix-app"
-version = "0.11.0"
-dependencies = [
- "anyhow",
- "gpui-kit",
- "librqbit",
- "peerflix-core",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "peerflix-core"
-version = "0.11.0"
-dependencies = [
- "anyhow",
  "bytes",
  "clap",
  "futures-util",
@@ -6005,6 +5978,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "peerflix-app"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "gpui-kit",
+ "librqbit",
+ "peerflix",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
