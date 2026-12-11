@@ -1,15 +1,19 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
+  "schedule": ["before 6am on monday"],
   "packageRules": [
     {
-      "matchManagers": ["github-actions"],
-      "groupName": "GitHub Actions"
+      "description": "One weekly PR for every non-major update, merged once CI passes",
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "non-major dependencies",
+      "automerge": true
     },
     {
-      "description": "Merge non-major updates once CI passes; majors wait for review",
-      "matchUpdateTypes": ["minor", "patch", "digest"],
-      "automerge": true
+      "description": "Majors wait for review, the Actions ones in a PR of their own",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["major"],
+      "groupName": "GitHub Actions"
     }
   ]
 }
