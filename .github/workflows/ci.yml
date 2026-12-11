@@ -8,20 +8,30 @@ on:
 permissions:
   contents: read
 
+# A new push makes the run of the one before it pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # The command line's checks, on Linux, which costs a tenth of macOS. Named
+  # ci, the check main's ruleset requires.
   ci:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5 # also caches the tools
       - uses: Swatinem/rust-cache@v2 # caches ~/.cargo and target/
-      - run: mise run lint
-      - run: mise run test
+      - run: cargo fmt --check
+      # The workspace's default member, the peerflix crate: the app is macOS only.
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
 
-  # The release's builds, alongside the checks. A broken app shows up before
-  # a tag, and the tag's release job, which can only restore caches saved on
-  # main, finds their dependencies already built.
+  # The app's checks and the release's builds, on main only. A broken app
+  # shows up before a tag, and the tag's release job, which can only restore
+  # caches saved on main, finds their dependencies already built.
   release:
+    if: github.event_name == 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -29,6 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy -p peerflix-app --all-targets --locked -- -D warnings
+      - run: cargo test -p peerflix-app --locked
       - run: mise run build
       - run: mise run app
