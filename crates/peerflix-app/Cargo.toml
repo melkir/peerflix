@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 peerflix.workspace = true
 anyhow.workspace = true
-gpui-kit = "0.12"
+gpui-kit = "0.13"
 librqbit.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
