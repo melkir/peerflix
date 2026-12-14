@@ -118,10 +118,7 @@ fn main() {
             })
             .detach();
             cx.on_window_closed(|cx, _| cx.quit()).detach();
-            if let Err(e) = open_window(cx) {
-                eprintln!("error: opening the window: {e:#}");
-                cx.quit();
-            }
+            open_window(cx);
         });
 }
 
@@ -146,7 +143,7 @@ fn stop(rt: &Runtime) {
 
 /// Opens the window, which draws its own title bar, a toolbar, with the
 /// traffic lights centered in it.
-fn open_window(cx: &mut App) -> anyhow::Result<()> {
+fn open_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1040.), px(680.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -158,9 +155,15 @@ fn open_window(cx: &mut App) -> anyhow::Result<()> {
         }),
         ..TitleBar::window_options()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let window = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| view::Peerflix::new(window, cx))
-    })?;
-    cx.activate(true);
-    Ok(())
+    });
+    cx.spawn(async move |cx| match window.await {
+        Ok(_) => cx.update(|cx| cx.activate(true)),
+        Err(e) => {
+            eprintln!("error: opening the window: {e:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
