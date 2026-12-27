@@ -65,8 +65,8 @@ pub struct Listing {
     meta: ListOnlyResponse,
     /// By id, None for BEP 47 padding.
     pub files: Vec<Option<TorrentFile>>,
-    /// The files worth choosing between, in order: the videos, episodes
-    /// first, or else the largest file.
+    /// The videos worth choosing between, in order, episodes first. Never
+    /// empty.
     pub episodes: Vec<usize>,
 }
 
@@ -77,7 +77,8 @@ fn cached(hash: &str) -> PathBuf {
 }
 
 /// Lists the files of the torrent at source, a magnet link, URL or .torrent
-/// file.
+/// file. Fails when none is a video, as in fakes that hold an archive or a
+/// program.
 pub async fn list(session: &Arc<Session>, source: &str) -> anyhow::Result<Listing> {
     let hash = Magnet::parse(source).ok().and_then(|m| m.as_id20());
     let add = match hash.and_then(|h| std::fs::read(cached(&h.as_string())).ok()) {
@@ -101,6 +102,11 @@ pub async fn list(session: &Arc<Session>, source: &str) -> anyhow::Result<Listin
         })
         .collect();
     let episodes = episodes(&files);
+    if episodes.is_empty() {
+        let largest = files.iter().flatten().max_by_key(|f| f.len);
+        let name = largest.map_or_else(|| "nothing".into(), |f| file_name(&f.path));
+        bail!("no video in the torrent, which may be a fake: it holds {name}");
+    }
     Ok(Listing {
         meta,
         files,
@@ -110,7 +116,7 @@ pub async fn list(session: &Arc<Session>, source: &str) -> anyhow::Result<Listin
 
 /// The ids of the videos worth choosing between, those at least a tenth the
 /// size of the largest, which leaves out samples: tagged episodes first,
-/// each group in natural order. The largest file when there's no video.
+/// each group in natural order.
 fn episodes(files: &[Option<TorrentFile>]) -> Vec<usize> {
     let all = || {
         files
@@ -121,14 +127,8 @@ fn episodes(files: &[Option<TorrentFile>]) -> Vec<usize> {
     let largest = all()
         .filter(|(_, f)| is_video(&f.path))
         .map(|(_, f)| f.len)
-        .max();
-    let Some(largest) = largest else {
-        return all()
-            .max_by_key(|(_, f)| f.len)
-            .map(|(i, _)| i)
-            .into_iter()
-            .collect();
-    };
+        .max()
+        .unwrap_or(0);
     let mut eps: Vec<_> = all()
         .filter(|(_, f)| is_video(&f.path) && f.len.saturating_mul(10) >= largest)
         .collect();
@@ -533,7 +533,7 @@ mod tests {
             ("Season 1/Show - S01E01.mkv", 1000),
         ]);
         assert_eq!(episodes(&pack), [2, 1, 0]);
-        assert_eq!(episodes(&files(&[("a.txt", 1), ("b.bin", 50)])), [1]);
+        assert!(episodes(&files(&[("a.txt", 1), ("b.zip", 50)])).is_empty());
     }
 
     #[test]
@@ -594,12 +594,16 @@ mod tests {
         );
     }
 
-    /// Lists a .torrent of a video and its subtitles, whose data is in dir,
-    /// in a session without networking.
-    async fn local_torrent(dir: &Path, data: &str) -> (Arc<Session>, Listing) {
+    /// Lists a .torrent of a file called name and its subtitles, whose data
+    /// is in dir, in a session without networking.
+    async fn local_torrent(
+        dir: &Path,
+        name: &str,
+        data: &str,
+    ) -> (Arc<Session>, anyhow::Result<Listing>) {
         let content = dir.join("content");
         std::fs::create_dir(&content).unwrap();
-        std::fs::write(content.join("video.mkv"), data).unwrap();
+        std::fs::write(content.join(name), data).unwrap();
         std::fs::write(content.join("video.srt"), "1").unwrap();
         let opts = CreateTorrentOptions {
             piece_length: Some(16 << 10),
@@ -620,8 +624,16 @@ mod tests {
             ..Default::default()
         };
         let session = Session::new_with_opts(dir.to_owned(), opts).await.unwrap();
-        let listing = list(&session, source).await.unwrap();
+        let listing = list(&session, source).await;
         (session, listing)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuses_torrent_without_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, listing) = local_torrent(dir.path(), "Sintel.zip", "data").await;
+        let error = listing.err().unwrap().to_string();
+        assert!(error.ends_with("it holds Sintel.zip"), "{error}");
     }
 
     /// Plays a local torrent's video and watches the download.
@@ -629,7 +641,8 @@ mod tests {
     async fn plays_local_torrent() {
         let dir = tempfile::tempdir().unwrap();
         let data = "0123456789".repeat(5000);
-        let (session, listing) = local_torrent(dir.path(), &data).await;
+        let (session, listing) = local_torrent(dir.path(), "video.mkv", &data).await;
+        let listing = listing.unwrap();
         let id = listing.episodes[0];
         assert_eq!(listing.file(id).unwrap().path, "video.mkv");
 
