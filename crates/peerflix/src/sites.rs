@@ -255,10 +255,10 @@ async fn eztv(client: &reqwest::Client, query: &Query) -> anyhow::Result<Vec<Tor
         1
     };
     let later = join_all((2..=pages).map(|n| eztv_page(client, &id, n))).await;
-    let items = first
-        .torrents
-        .into_iter()
-        .chain(later.into_iter().flatten().flat_map(|p| p.torrents));
+    let items = std::iter::once(first)
+        .chain(later.into_iter().flatten())
+        .filter_map(|p| p.torrents)
+        .flatten();
     let wanted = |it: &EztvItem| {
         let found = match (it.season.parse(), it.episode.parse()) {
             (Ok(s), Ok(e)) => Some(Episode::Episode(s, e)),
@@ -288,8 +288,8 @@ async fn eztv(client: &reqwest::Client, query: &Query) -> anyhow::Result<Vec<Tor
 #[derive(Deserialize)]
 struct EztvPage {
     torrents_count: usize,
-    #[serde(default)]
-    torrents: Vec<EztvItem>,
+    /// Null when there are none.
+    torrents: Option<Vec<EztvItem>>,
 }
 
 #[derive(Deserialize)]
@@ -491,6 +491,14 @@ mod tests {
         );
         let season = parse_tpb(json, false, Some(Episode::Season(1))).unwrap();
         assert_eq!(season.len(), 2);
+    }
+
+    #[test]
+    fn parses_empty_eztv() {
+        let json =
+            r#"{"imdb_id":"1748166","torrents_count":0,"limit":100,"page":1,"torrents":null}"#;
+        let page: EztvPage = serde_json::from_str(json).unwrap();
+        assert!(page.torrents.is_none());
     }
 
     #[test]
