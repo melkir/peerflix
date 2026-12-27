@@ -3,17 +3,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    progress::Progress,
-    v_flex,
-};
-use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Task, Window, div, prelude::FluentBuilder as _,
-};
+use cpui::{IconName, Ui, Waker};
 use peerflix::{
     iina::Iina,
     torrent::{Control, Listing, Status},
@@ -21,24 +11,25 @@ use peerflix::{
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use crate::Runtime;
+use crate::{Outbox, Runtime};
 
-#[derive(Default)]
 pub struct Streams {
     rows: Vec<Row>,
     next_id: usize,
+    /// What the streams tell the window, each with its row's id.
+    events: mpsc::UnboundedReceiver<(usize, Event)>,
+    sender: mpsc::UnboundedSender<(usize, Event)>,
 }
 
 struct Row {
     id: usize,
     /// The torrent's, which plays once at a time.
     listing: Arc<Listing>,
-    name: SharedString,
+    name: String,
     state: State,
     stop: CancellationToken,
     /// Streaming, until a stream of the same torrent takes over.
     task: Option<JoinHandle<()>>,
-    _events: Task<()>,
 }
 
 enum State {
@@ -48,7 +39,7 @@ enum State {
         status: Option<Status>,
     },
     Stopping,
-    Failed(SharedString),
+    Failed(String),
 }
 
 /// What a stream tells the window.
@@ -59,15 +50,34 @@ enum Event {
     Ended(Result<(), String>),
 }
 
+/// The button pressed in a row.
+enum Press {
+    Pause,
+    Stop,
+}
+
+impl Default for Streams {
+    fn default() -> Self {
+        let (sender, events) = mpsc::unbounded_channel();
+        Self {
+            rows: Vec::new(),
+            next_id: 0,
+            events,
+            sender,
+        }
+    }
+}
+
 impl Streams {
     /// Streams file id of listing, the torrent titled title, after stopping
     /// the stream of the same torrent, if any.
     pub fn play(
         &mut self,
-        title: SharedString,
+        rt: &Runtime,
+        waker: Waker,
+        title: String,
         listing: Arc<Listing>,
         id: usize,
-        cx: &mut Context<Self>,
     ) {
         let previous = self
             .rows
@@ -80,9 +90,10 @@ impl Streams {
             }
             row.task.take()
         });
-        let rt = cx.global::<Runtime>();
+        let row = self.next_id;
+        self.next_id += 1;
         let (stop, session) = (rt.shutdown.child_token(), rt.session.clone());
-        let (events, mut received) = mpsc::unbounded_channel();
+        let events = Outbox::new(self.sender.clone(), waker);
         let task = rt.streams.spawn_on(
             {
                 let (listing, stop) = (listing.clone(), stop.clone());
@@ -90,24 +101,13 @@ impl Streams {
                     if let Some(previous) = previous {
                         let _ = previous.await;
                     }
-                    let result = stream(&session, &listing, id, &stop, &events).await;
-                    let _ = events.send(Event::Ended(result.map_err(|e| format!("{e:#}"))));
+                    let tell = |event| events.send((row, event));
+                    let result = stream(&session, &listing, id, &stop, &tell).await;
+                    tell(Event::Ended(result.map_err(|e| format!("{e:#}"))));
                 }
             },
             &rt.tokio,
         );
-        let row = self.next_id;
-        self.next_id += 1;
-        let events = cx.spawn(async move |this, cx| {
-            while let Some(event) = received.recv().await {
-                if this
-                    .update(cx, |this, cx| this.on_event(row, event, cx))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
         self.rows.push(Row {
             id: row,
             listing,
@@ -115,21 +115,17 @@ impl Streams {
             state: State::Starting,
             stop,
             task: Some(task),
-            _events: events,
         });
-        cx.notify();
     }
 
-    fn row(&mut self, id: usize) -> Option<&mut Row> {
-        self.rows.iter_mut().find(|r| r.id == id)
-    }
-
-    fn on_event(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
-        let Some(row) = self.row(id) else { return };
+    fn on_event(&mut self, id: usize, event: Event) {
+        let Some(row) = self.rows.iter_mut().find(|r| r.id == id) else {
+            return;
+        };
         match (event, &mut row.state) {
             // A stream told to stop meanwhile stays stopping.
             (Event::Playing(name, control), State::Starting) => {
-                row.name = name.into();
+                row.name = name;
                 row.state = State::Playing {
                     control,
                     status: None,
@@ -137,141 +133,127 @@ impl Streams {
             }
             (Event::Status(new), State::Playing { status, .. }) => *status = Some(new),
             (Event::Ended(Ok(())), _) => self.rows.retain(|r| r.id != id),
-            (Event::Ended(Err(e)), _) => row.state = State::Failed(e.into()),
+            (Event::Ended(Err(e)), _) => row.state = State::Failed(e),
             (Event::Playing(..) | Event::Status(_), _) => {}
         }
-        cx.notify();
     }
 
-    /// Pauses stream id's download, or resumes it, as the next status shows.
-    fn toggle_pause(&mut self, id: usize, cx: &mut Context<Self>) {
-        let Some(State::Playing {
+    /// Shows the streams, a row each.
+    pub fn ui(&mut self, rt: &Runtime, ui: &mut Ui<'_>) {
+        while let Ok((id, event)) = self.events.try_recv() {
+            self.on_event(id, event);
+        }
+        // A failed stream is forgotten as it's dismissed; the others are
+        // removed once they have ended.
+        self.rows
+            .retain_mut(|row| match ui.key(row.id, |ui| row.ui(ui)) {
+                Some(Press::Pause) => {
+                    row.toggle_pause(rt);
+                    true
+                }
+                Some(Press::Stop) if matches!(row.state, State::Failed(_)) => false,
+                Some(Press::Stop) => {
+                    row.state = State::Stopping;
+                    row.stop.cancel();
+                    true
+                }
+                None => true,
+            });
+    }
+}
+
+impl Row {
+    /// Pauses the download, or resumes it, as the next status shows.
+    fn toggle_pause(&self, rt: &Runtime) {
+        let State::Playing {
             control,
             status: Some(status),
-        }) = self.row(id).map(|r| &r.state)
+        } = &self.state
         else {
             return;
         };
         let (control, pause) = (control.clone(), !matches!(status, Status::Paused { .. }));
         // A failure shows as the state not changing.
-        cx.global::<Runtime>()
-            .tokio
+        rt.tokio
             .spawn(async move { control.set_paused(pause).await });
     }
 
-    /// Stops stream id, or forgets it once it has failed.
-    fn stop(&mut self, id: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.row(id) else { return };
-        if let State::Failed(_) = row.state {
-            self.rows.retain(|r| r.id != id);
-        } else {
-            // It's removed once it has ended.
-            row.state = State::Stopping;
-            row.stop.cancel();
-        }
-        cx.notify();
-    }
-
-    fn render_row(row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let id = row.id;
-        let theme = cx.theme();
-        let (line, status): (SharedString, _) = match &row.state {
+    fn ui(&self, ui: &mut Ui<'_>) -> Option<Press> {
+        let theme = ui.theme();
+        let (line, status) = match &self.state {
             State::Starting | State::Playing { status: None, .. } => ("Starting…".into(), None),
             State::Playing {
                 status: Some(s), ..
-            } => (s.describe().into(), Some(*s)),
+            } => (s.describe(), Some(*s)),
             State::Stopping => ("Stopping…".into(), None),
             State::Failed(e) => (e.clone(), None),
         };
-        let failed = matches!(row.state, State::Failed(_));
-        let paused = matches!(status, Some(Status::Paused { .. }));
-        let progress = Progress::new(("progress", id))
-            .small()
-            .loading(!failed && matches!(status, None | Some(Status::Checking)))
-            .value(status.map_or(0., |s| s.percent() as f32));
-        let text = if failed {
-            theme.danger
-        } else {
-            theme.muted_foreground
+        let failed = matches!(self.state, State::Failed(_));
+        // None while there's no telling, which shows as moving.
+        let progress = match status {
+            None | Some(Status::Checking) => failed.then_some(0.),
+            Some(s) => Some(s.percent() / 100.),
         };
-        h_flex()
-            .id(("stream", id))
-            .gap_3()
-            .px_3()
-            .py_2()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
-            .child(div().w_40().child(progress))
-            .child(
-                div()
-                    .w_72()
-                    .truncate()
-                    .text_sm()
-                    .text_color(text)
-                    .child(line),
-            )
-            .child(
-                h_flex()
-                    .w_16()
-                    .justify_end()
-                    .gap_1()
-                    .when(status.is_some_and(Status::pausable), |el| {
-                        el.child(pause_button(id, paused, cx))
-                    })
-                    .when(!matches!(row.state, State::Stopping), |el| {
-                        el.child(stop_button(id, failed, cx))
-                    }),
-            )
+        ui.separator();
+        ui.row().w_fill().px(12).py(8).gap(12).children(|ui| {
+            ui.text(&self.name).w_fill().truncate();
+            ui.progress(progress).w(160).aria_label("Download");
+            let color = if failed {
+                theme.danger
+            } else {
+                theme.muted_foreground
+            };
+            let line = ui.text(line).w(320).text_sm().tabular_nums(true);
+            line.text_color(color).truncate();
+            ui.row()
+                .w(64)
+                .h(theme.control_height_sm)
+                .justify_end()
+                .gap(4)
+                .children(|ui| self.buttons(status, ui))
+        })
+    }
+
+    fn buttons(&self, status: Option<Status>, ui: &mut Ui<'_>) -> Option<Press> {
+        let mut press = None;
+        if let Some(status) = status.filter(|s| s.pausable()) {
+            let (icon, label) = if matches!(status, Status::Paused { .. }) {
+                (IconName::Play, "Resume download")
+            } else {
+                (IconName::Pause, "Pause download")
+            };
+            if icon_button(ui, icon, label) {
+                press = Some(Press::Pause);
+            }
+        }
+        let stop = match self.state {
+            State::Stopping => return press,
+            State::Failed(_) => "Dismiss",
+            State::Starting | State::Playing { .. } => "Stop",
+        };
+        if icon_button(ui, IconName::Close, stop) {
+            press = Some(Press::Stop);
+        }
+        press
     }
 }
 
-fn pause_button(id: usize, paused: bool, cx: &mut Context<Streams>) -> Button {
-    Button::new(("pause", id))
-        .ghost()
-        .xsmall()
-        .icon(if paused {
-            IconName::Play
-        } else {
-            IconName::Pause
-        })
-        .tooltip(if paused {
-            "Resume download"
-        } else {
-            "Pause download"
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pause(id, cx)))
-}
-
-fn stop_button(id: usize, failed: bool, cx: &mut Context<Streams>) -> Button {
-    Button::new(("stop", id))
-        .ghost()
-        .xsmall()
-        .icon(IconName::Close)
-        .tooltip(if failed { "Dismiss" } else { "Stop" })
-        .on_click(cx.listener(move |this, _, _, cx| this.stop(id, cx)))
-}
-
-impl Render for Streams {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows: Vec<_> = self
-            .rows
-            .iter()
-            .map(|row| Self::render_row(row, cx))
-            .collect();
-        v_flex().children(rows)
-    }
+/// A small button that shows icon, and label as its tooltip. Returns whether
+/// it was clicked.
+pub fn icon_button(ui: &mut Ui<'_>, icon: IconName, label: &str) -> bool {
+    let button = ui.button(label).icon(icon).icon_only();
+    button.ghost().small().tooltip(label).clicked()
 }
 
 /// Streams file id of listing into an IINA of its own until stop, the
-/// player quits, or no player has been connected for a while, telling
-/// events how it's going.
+/// player quits, or no player has been connected for a while, telling how
+/// it's going.
 async fn stream(
     session: &Arc<librqbit::Session>,
     listing: &Listing,
     id: usize,
     stop: &CancellationToken,
-    events: &mpsc::UnboundedSender<Event>,
+    tell: &impl Fn(Event),
 ) -> anyhow::Result<()> {
     let Some(playing) = stop
         .run_until_cancelled(listing.play(session, id, stop))
@@ -280,7 +262,7 @@ async fn stream(
         return Ok(());
     };
     let playing = playing?;
-    let _ = events.send(Event::Playing(
+    tell(Event::Playing(
         playing.stream.name.clone(),
         playing.control(),
     ));
@@ -294,6 +276,79 @@ async fn stream(
         }
     };
     playing
-        .watch(stop, player, |s| drop(events.send(Event::Status(s))))
+        .watch(stop, player, |s| tell(Event::Status(s)))
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::App;
+    use cpui_test::{Harness, Role, Setup};
+    use peerflix::torrent;
+
+    use super::*;
+    use crate::testing;
+
+    struct Window(Runtime, Streams);
+
+    impl App for Window {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            self.1.ui(&self.0, ui);
+        }
+    }
+
+    #[test]
+    fn rows_follow_their_streams() {
+        let (tokio, dir) = (testing::tokio(), tempfile::tempdir().unwrap());
+        let rt = testing::runtime(&tokio, dir.path());
+        let (listing, control) = tokio.block_on(async {
+            let source = testing::season(dir.path()).await;
+            let listing = torrent::list(&rt.session, &source).await.unwrap();
+            let playing = listing.play(&rt.session, listing.episodes[0], &rt.shutdown);
+            let control = playing.await.unwrap().control();
+            (Arc::new(listing), control)
+        });
+        // Nothing runs from here on: the test tells the window what streams would.
+        let mut streams = Streams::default();
+        for id in [0, 1] {
+            let title = format!("Pioneer One {id}");
+            streams.play(&rt, Waker::new(|| {}), title, listing.clone(), id);
+        }
+        let sender = streams.sender.clone();
+        let tell = |app: &mut Harness<Window>, id, event| {
+            assert!(sender.send((id, event)).is_ok());
+            app.frame();
+        };
+        let mut app = Harness::with(Setup::new().size(1040, 200), Window(rt, streams));
+        // The same torrent plays once at a time.
+        assert!(app.find(Role::Label, "Stopping…").is_some());
+        assert!(app.find(Role::Label, "Starting…").is_some());
+        tell(&mut app, 0, Event::Ended(Ok(())));
+        assert_eq!(app.app.1.rows.len(), 1);
+
+        tell(&mut app, 1, Event::Playing("S01E02.mkv".into(), control));
+        let status = Status::Downloading {
+            percent: 40.,
+            speed: 3 << 20,
+            peers: 12,
+            seen: 48,
+        };
+        tell(&mut app, 1, Event::Status(status));
+        assert!(app.find(Role::Label, "S01E02.mkv").is_some());
+        assert!(app.find(Role::Button, "Pause download").is_some());
+        tell(&mut app, 1, Event::Status(Status::Paused { percent: 40. }));
+        assert!(app.find(Role::Button, "Resume download").is_some());
+
+        app.click(Role::Button, "Stop");
+        assert!(app.app.1.rows[0].stop.is_cancelled());
+        assert!(app.find(Role::Button, "Stop").is_none());
+        tell(
+            &mut app,
+            1,
+            Event::Ended(Err("IINA isn't installed".into())),
+        );
+        assert!(app.find(Role::Label, "IINA isn't installed").is_some());
+        app.click(Role::Button, "Dismiss");
+        assert!(app.app.1.rows.is_empty());
+    }
 }

@@ -2,41 +2,24 @@
 //! torrent into IINA.
 
 mod streams;
-mod table;
-mod theme;
+#[cfg(test)]
+mod testing;
 mod view;
+mod window_buttons;
 
-use std::{sync::Arc, time::Duration};
+use std::{process::ExitCode, rc::Rc, sync::Arc, time::Duration};
 
-use gpui_kit::{
-    App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    WindowBounds, WindowOptions, component::TitleBar, px, size,
-};
+use cpui::{BaseColor, Color, Options, Theme, Waker};
 use librqbit::Session;
 use peerflix::{search, torrent, util};
+use tokio::sync::mpsc;
 use tokio_util::{
     sync::CancellationToken,
     task::{AbortOnDropHandle, TaskTracker},
 };
 
-gpui_kit::actions!(
-    peerflix,
-    [
-        /// Quits the app, stopping every stream.
-        Quit,
-        SelectPrev,
-        SelectNext,
-        /// Opens the selected result, or plays the selected episode.
-        Confirm,
-        /// Goes back to the results.
-        Back,
-        NextCategory,
-        PrevCategory,
-    ]
-);
-
-/// tokio, which the lib's async work needs and GPUI's executor isn't, and
-/// what every stream and search shares, for as long as the app runs.
+/// tokio, which the lib's async work needs and cpui doesn't have, and what
+/// every stream and search shares, for as long as the app runs.
 pub struct Runtime {
     pub tokio: tokio::runtime::Handle,
     pub session: Arc<Session>,
@@ -48,122 +31,123 @@ pub struct Runtime {
     pub streams: TaskTracker,
 }
 
-impl Global for Runtime {}
+/// Where work on tokio leaves messages for the window, which draws a frame
+/// to read them.
+pub struct Outbox<T> {
+    sender: mpsc::UnboundedSender<T>,
+    waker: Waker,
+}
 
-/// Runs fut on tokio, returning a future of its output that GPUI can await
-/// and whose drop aborts fut.
-pub fn spawn<F>(cx: &App, fut: F) -> impl Future<Output = F::Output> + use<F>
-where
-    F: Future<Output: Send + 'static> + Send + 'static,
-{
-    let task = AbortOnDropHandle::new(cx.global::<Runtime>().tokio.spawn(fut));
-    // Only this future's drop aborts it, so an error is a panic.
-    async move {
-        task.await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+impl<T> Outbox<T> {
+    pub fn new(sender: mpsc::UnboundedSender<T>, waker: Waker) -> Self {
+        Self { sender, waker }
+    }
+
+    pub fn send(&self, message: T) {
+        // No one is left to read it once the window or the task is gone.
+        if self.sender.send(message).is_ok() {
+            self.waker.wake();
+        }
     }
 }
 
-fn main() {
+/// Work on tokio and the messages it left. Dropping it stops the work.
+pub struct Task<T> {
+    messages: mpsc::UnboundedReceiver<T>,
+    _work: AbortOnDropHandle<()>,
+}
+
+impl<T> Task<T> {
+    /// The next message, if there is one already.
+    pub fn try_next(&mut self) -> Option<T> {
+        self.messages.try_recv().ok()
+    }
+}
+
+impl Runtime {
+    /// Runs work on tokio, handing it an outbox that wakes the window.
+    pub fn spawn<T, F>(&self, waker: Waker, work: impl FnOnce(Outbox<T>) -> F) -> Task<T>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (sender, messages) = mpsc::unbounded_channel();
+        Task {
+            messages,
+            _work: AbortOnDropHandle::new(self.tokio.spawn(work(Outbox::new(sender, waker)))),
+        }
+    }
+
+    /// Stops the streams, closing their players and naming their finished
+    /// files, then the session, for up to 2 s.
+    async fn stop(&self) {
+        self.shutdown.cancel();
+        self.streams.close();
+        let stopping = async {
+            self.streams.wait().await;
+            self.session.stop().await;
+        };
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stopping).await;
+        if stopped.is_err() {
+            eprintln!("Quitting without waiting further for the streams to stop");
+        }
+    }
+}
+
+/// The body text's size, the others following: cpui's own on macOS, 13, is
+/// small for a list to read.
+const FONT_SIZE: f32 = 15.;
+
+/// cpui's theme, base, in neutral grays and with white text on its blue,
+/// which cpui makes black in the dark.
+fn theme(base: Theme) -> Theme {
+    Theme {
+        accent_foreground: Color::hex(0xff_ffff),
+        ..base
+            .with_base_color(BaseColor::Neutral)
+            .with_accent(Color::hex(0x34_78f6))
+            .with_font_size(FONT_SIZE)
+            .with_radius(8)
+    }
+}
+
+fn main() -> ExitCode {
     util::raise_open_file_limit();
     let tokio = tokio::runtime::Runtime::new().expect("tokio starts");
+    let result = run(&tokio);
+    // Without waiting for its threads: the next run's data check catches any
+    // piece left unwritten.
+    tokio.shutdown_background();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the app until it quits.
+fn run(tokio: &tokio::runtime::Runtime) -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     let session = tokio.block_on(torrent::session(
         torrent::default_dir(),
         shutdown.child_token(),
-    ));
-    let started = session.and_then(|session| Ok((session, search::client()?)));
-    let (session, client) = started.unwrap_or_else(|e| {
-        eprintln!("error: {e:#}");
-        std::process::exit(1)
-    });
-    let streams = TaskTracker::new();
-    let runtime = Runtime {
+    ))?;
+    let rt = Rc::new(Runtime {
         tokio: tokio.handle().clone(),
         session,
-        client,
+        client: search::client()?,
         shutdown,
-        streams,
-    };
-    // Quitting exits from within run, so tokio is never shut down: the next
-    // run's data check catches any piece left unwritten.
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            theme::init(cx);
-            cx.set_global(runtime);
-            // Typing goes to the search box, and the arrows and Enter to the
-            // results. Tab switches category, as in the command line's search.
-            let input = Some("Peerflix > Input");
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("up", SelectPrev, input),
-                KeyBinding::new("down", SelectNext, input),
-                KeyBinding::new("tab", NextCategory, input),
-                KeyBinding::new("shift-tab", PrevCategory, input),
-                KeyBinding::new("escape", Back, input),
-                KeyBinding::new("enter", Confirm, Some("Peerflix > DataTable")),
-                KeyBinding::new("escape", Back, Some("Peerflix > DataTable")),
-            ]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.set_menus([Menu {
-                name: "Peerflix".into(),
-                items: vec![MenuItem::action("Quit Peerflix", Quit)],
-                disabled: false,
-            }]);
-            cx.on_app_quit(|cx| {
-                stop(cx.global::<Runtime>());
-                std::future::ready(())
-            })
-            .detach();
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            open_window(cx);
-        });
-}
-
-/// Stops the streams, closing their players and naming their finished
-/// files, then the session. GPUI gives quitting only 200 ms, so this blocks
-/// GPUI's thread, not one of tokio's, for up to 2 s.
-fn stop(rt: &Runtime) {
-    rt.shutdown.cancel();
-    rt.streams.close();
-    let (streams, session) = (rt.streams.clone(), rt.session.clone());
-    let stopping = async move {
-        streams.wait().await;
-        session.stop().await;
-    };
-    let stopped = rt
-        .tokio
-        .block_on(async { tokio::time::timeout(Duration::from_secs(2), stopping).await });
-    if stopped.is_err() {
-        eprintln!("Quitting without waiting further for the streams to stop");
-    }
-}
-
-/// Opens the window, which draws its own title bar, a toolbar, with the
-/// traffic lights centered in it.
-fn open_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1040.), px(680.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions {
-            // Hidden, but named in the Dock's menu and Mission Control.
-            title: Some("Peerflix".into()),
-            traffic_light_position: Some(view::TRAFFIC_LIGHTS),
-            ..TitleBar::title_bar_options()
-        }),
-        ..TitleBar::window_options()
-    };
-    let window = gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| view::Peerflix::new(window, cx))
+        streams: TaskTracker::new(),
     });
-    cx.spawn(async move |cx| match window.await {
-        Ok(_) => cx.update(|cx| cx.activate(true)),
-        Err(e) => {
-            eprintln!("error: opening the window: {e:#}");
-            cx.update(|cx| cx.quit());
-        }
-    })
-    .detach();
+    let options = Options::new("Peerflix")
+        .size(1040, 680)
+        .min_size(640, 360)
+        .centered()
+        // The categories and the search box go beside the window's buttons.
+        .integrated_title_bar(true)
+        .themes(theme(Theme::light()), theme(Theme::dark()));
+    let ran = cpui::run(options, view::Peerflix::new(rt.clone()));
+    tokio.block_on(rt.stop());
+    Ok(ran?)
 }

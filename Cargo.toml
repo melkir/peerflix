@@ -75,8 +75,8 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# The app's: GPUI renders every frame, so it's optimized for speed, and thin
-# LTO keeps its much larger build reasonable.
+# The app's: cpui draws on the CPU, so it's optimized for speed, and thin LTO
+# keeps its larger build reasonable.
 [profile.app]
 inherits = "release"
 opt-level = 3

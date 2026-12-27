@@ -21,7 +21,7 @@ Search needs [fzf](https://github.com/junegunn/fzf) 0.60 or later. For fish comp
 
 - **IINA plugin**: enter `melkir/peerflix` under **Settings › Plugins › Install from GitHub…**, then
 use **Plugin › Search Torrents…**. It needs the command line installed.
-- **App**: download `peerflix-app-vX.Y.Z.zip` from the [latest release](https://github.com/melkir/peerflix/releases/latest),  
+- **App** (macOS 13 or later): download `peerflix-app-vX.Y.Z.zip` from the [latest release](https://github.com/melkir/peerflix/releases/latest),  
 move `Peerflix.app` to `/Applications`, and since it isn't notarized, run  
 `xattr -dr com.apple.quarantine /Applications/Peerflix.app` once.
 

@@ -13,8 +13,13 @@ workspace = true
 [dependencies]
 peerflix.workspace = true
 anyhow.workspace = true
-gpui-kit = "0.13"
+cpui = "0.4.3"
 librqbit.workspace = true
-serde_json.workspace = true
+# To center the window's buttons in the title bar, which cpui leaves in place.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
 tokio.workspace = true
 tokio-util.workspace = true
+
+[dev-dependencies]
+cpui-test = "0.4.3"
+tempfile.workspace = true
